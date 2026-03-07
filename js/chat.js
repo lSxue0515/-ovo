@@ -13,6 +13,11 @@ var _chatPersonas = [];
 var _chatActivePersonaId = '';
 var _peEditingId = null;
 var _peAvatarData = '';
+var _chatConversationKeyboardContextReady = false;
+var _chatConversationBottomBarResizeObserver = null;
+var _chatConversationStructureObserver = null;
+var _chatConversationObservedBottomBar = null;
+var _chatConversationDeferredRenderTimer = 0;
 
 var _chatWorldBookLib = [];
 var _chatStickerLib = [];
@@ -167,17 +172,7 @@ function openChatApp() {
 }
 function closeChatApp() {
     var o = document.getElementById('chatAppOverlay');
-    if (o) {
-        // ★ 先强制移除所有子元素的 backdrop-filter，防止 Android 糊屏残影
-        o.style.backdropFilter = 'none';
-        o.style.webkitBackdropFilter = 'none';
-        // 稍微延迟再移除 show，让浏览器来得及清除 blur 层
-        setTimeout(function () {
-            o.style.backdropFilter = '';
-            o.style.webkitBackdropFilter = '';
-            o.classList.remove('show');
-        }, 30);
-    }
+    if (o) o.classList.remove('show');
     closeChatConversation(); closeCreateRole(); closeChatMenu();
     closeProfilePage(); closePersonaEditor();
 }
@@ -498,7 +493,214 @@ function deletePersona(id) {
 /* ================================================================
    人设编辑器
    ================================================================ */
+var _chatEditorKeyboardContextsReady = false;
+
+function getChatConversationOverlay() {
+    return document.getElementById('chatConversation');
+}
+
+function getChatConversationRoot() {
+    return getChatConversationOverlay();
+}
+
+function getChatConversationBody() {
+    return document.getElementById('chatConvBody');
+}
+
+function getChatConversationBottomBar() {
+    var root = getChatConversationOverlay();
+    return root ? root.querySelector('.chat-conv-bottombar') : null;
+}
+
+function getChatConversationInput() {
+    return document.getElementById('chatConvInput');
+}
+
+function getChatConversationBottomGap() {
+    var body = getChatConversationBody();
+    if (!body) return 0;
+    return Math.max(0, body.scrollHeight - body.clientHeight - body.scrollTop);
+}
+
+function syncChatConversationBottomBarHeight() {
+    var conv = getChatConversationRoot();
+    var bottomBar = getChatConversationBottomBar();
+    if (!conv) return;
+    if (!bottomBar) {
+        conv.style.setProperty('--chat-conv-bottom-bar-height', '0px');
+        return;
+    }
+
+    var styles = window.getComputedStyle(bottomBar);
+    var marginTop = parseFloat(styles.marginTop) || 0;
+    var marginBottom = parseFloat(styles.marginBottom) || 0;
+    var totalHeight = Math.round(bottomBar.offsetHeight + marginTop + marginBottom);
+    conv.style.setProperty('--chat-conv-bottom-bar-height', totalHeight + 'px');
+}
+
+function disconnectChatConversationKeyboardObservers() {
+    if (_chatConversationBottomBarResizeObserver) {
+        _chatConversationBottomBarResizeObserver.disconnect();
+        _chatConversationBottomBarResizeObserver = null;
+    }
+    _chatConversationObservedBottomBar = null;
+    if (_chatConversationStructureObserver) {
+        _chatConversationStructureObserver.disconnect();
+        _chatConversationStructureObserver = null;
+    }
+}
+
+function refreshChatConversationKeyboardContext() {
+    syncChatConversationBottomBarHeight();
+    if (window.KeyboardManager) window.KeyboardManager.refreshKeyboardContext('chat-conversation', 'bottom-bar-resize');
+}
+
+function bindChatConversationKeyboardObservers() {
+    disconnectChatConversationKeyboardObservers();
+    syncChatConversationBottomBarHeight();
+
+    var conv = getChatConversationOverlay();
+    if (!conv) return;
+
+    var bindBottomBarObserver = function () {
+        var bottomBar = getChatConversationBottomBar();
+        if (!bottomBar || typeof ResizeObserver !== 'function') return;
+        if (_chatConversationObservedBottomBar === bottomBar) return;
+        if (_chatConversationBottomBarResizeObserver) _chatConversationBottomBarResizeObserver.disconnect();
+        _chatConversationBottomBarResizeObserver = new ResizeObserver(function () {
+            refreshChatConversationKeyboardContext();
+        });
+        _chatConversationBottomBarResizeObserver.observe(bottomBar);
+        _chatConversationObservedBottomBar = bottomBar;
+    };
+
+    bindBottomBarObserver();
+
+    if (typeof MutationObserver === 'function') {
+        _chatConversationStructureObserver = new MutationObserver(function (mutations) {
+            var bottomBarChanged = false;
+            for (var i = 0; i < mutations.length; i++) {
+                var mutation = mutations[i];
+                for (var j = 0; j < mutation.addedNodes.length; j++) {
+                    var added = mutation.addedNodes[j];
+                    if (added === _chatConversationObservedBottomBar || (added.classList && added.classList.contains('chat-conv-bottombar'))) {
+                        bottomBarChanged = true;
+                        break;
+                    }
+                }
+                if (bottomBarChanged) break;
+                for (var k = 0; k < mutation.removedNodes.length; k++) {
+                    var removed = mutation.removedNodes[k];
+                    if (removed === _chatConversationObservedBottomBar || (removed.classList && removed.classList.contains('chat-conv-bottombar'))) {
+                        bottomBarChanged = true;
+                        break;
+                    }
+                }
+                if (bottomBarChanged) break;
+            }
+            if (!bottomBarChanged) return;
+            bindBottomBarObserver();
+            refreshChatConversationKeyboardContext();
+        });
+        _chatConversationStructureObserver.observe(conv, { childList: true });
+    }
+}
+
+function ensureChatConversationKeyboardContext() {
+    if (_chatConversationKeyboardContextReady || !window.KeyboardManager) return;
+
+    window.KeyboardManager.registerKeyboardContext({
+        id: 'chat-conversation',
+        getRoot: getChatConversationRoot,
+        getScrollContainer: getChatConversationBody,
+        getMessageScroller: getChatConversationBody,
+        getBottomBar: getChatConversationBottomBar,
+        getInputs: function () {
+            var input = getChatConversationInput();
+            return input ? [input] : [];
+        },
+        isVisible: function () {
+            var overlayRoot = getChatConversationOverlay();
+            return !!(overlayRoot && overlayRoot.classList.contains('show'));
+        },
+        ensureResizesContent: true,
+        scrollStrategy: 'message-flow',
+        preserveBottomAnchor: true,
+        bottomStickThreshold: 72,
+        shouldStickToBottom: function () {
+            return getChatConversationBottomGap() <= 72;
+        },
+        onBeforeSync: function () {
+            syncChatConversationBottomBarHeight();
+        },
+        onStateChange: function (keyboardActive, keyboardOffset) {
+            var conv = getChatConversationRoot();
+            var overlayRoot = getChatConversationOverlay();
+            var overlay = document.getElementById('chatAppOverlay');
+            if (!conv) return;
+            conv.classList.toggle('chat-keyboard-active', !!keyboardActive);
+            conv.style.setProperty('--chat-keyboard-inset', (keyboardActive ? keyboardOffset : 0) + 'px');
+            if (overlayRoot) overlayRoot.classList.toggle('chat-keyboard-active', !!keyboardActive);
+            if (overlay) overlay.classList.toggle('chat-keyboard-active', !!keyboardActive);
+        },
+        onActivate: function () {
+            bindChatConversationKeyboardObservers();
+            refreshChatConversationKeyboardContext();
+        },
+        onDeactivate: function () {
+            disconnectChatConversationKeyboardObservers();
+            var conv = getChatConversationRoot();
+            var overlayRoot = getChatConversationOverlay();
+            var overlay = document.getElementById('chatAppOverlay');
+            if (conv) {
+                conv.classList.remove('chat-keyboard-active');
+                conv.style.setProperty('--chat-conv-bottom-bar-height', '0px');
+                conv.style.setProperty('--chat-keyboard-inset', '0px');
+            }
+            if (overlayRoot) overlayRoot.classList.remove('chat-keyboard-active');
+            if (overlay) overlay.classList.remove('chat-keyboard-active');
+        }
+    });
+
+    _chatConversationKeyboardContextReady = true;
+}
+
+function ensureChatEditorKeyboardContexts() {
+    if (_chatEditorKeyboardContextsReady || !window.KeyboardManager) return;
+
+    window.KeyboardManager.registerKeyboardContext({
+        id: 'chat-persona-editor',
+        getRoot: function () { return document.getElementById('chatPersonaEditor'); },
+        getScrollContainer: function () { return document.querySelector('#chatPersonaEditor .chat-pe-body'); },
+        getInputs: function () {
+            var root = document.getElementById('chatPersonaEditor');
+            return root ? root.querySelectorAll('.chat-pe-input, .chat-pe-textarea') : [];
+        },
+        isVisible: function () {
+            var root = document.getElementById('chatPersonaEditor');
+            return !!(root && root.classList.contains('show'));
+        }
+    });
+
+    window.KeyboardManager.registerKeyboardContext({
+        id: 'chat-create-role',
+        getRoot: function () { return document.getElementById('chatCreateRole'); },
+        getScrollContainer: function () { return document.querySelector('#chatCreateRole .chat-create-body'); },
+        getInputs: function () {
+            var root = document.getElementById('chatCreateRole');
+            return root ? root.querySelectorAll('.chat-cr-input, .chat-cr-textarea') : [];
+        },
+        isVisible: function () {
+            var root = document.getElementById('chatCreateRole');
+            return !!(root && root.classList.contains('show'));
+        }
+    });
+
+    _chatEditorKeyboardContextsReady = true;
+}
+
 function openPersonaEditor(editId) {
+    ensureChatEditorKeyboardContexts();
     _peEditingId = editId || null; _peAvatarData = '';
     var panel = document.getElementById('chatPersonaEditor'); if (!panel) return;
     panel.querySelector('.chat-pe-title').textContent = editId ? '编辑角色' : '新建角色';
@@ -521,9 +723,11 @@ function openPersonaEditor(editId) {
         }
     }
     panel.classList.add('show');
+    if (window.KeyboardManager) window.KeyboardManager.activateKeyboardContext('chat-persona-editor');
 }
 function closePersonaEditor() {
     var p = document.getElementById('chatPersonaEditor'); if (p) p.classList.remove('show');
+    if (window.KeyboardManager) window.KeyboardManager.deactivateKeyboardContext('chat-persona-editor');
     _peEditingId = null; _peAvatarData = '';
 }
 function selectPeGender(g) {
@@ -570,6 +774,7 @@ function savePersona() {
    创建AI聊天角色
    ================================================================ */
 function openCreateRole(editId) {
+    ensureChatEditorKeyboardContexts();
     _chatEditingRoleId = editId || null; _crAvatarData = '';
     _crMountPersona = ''; _crMountWorldBook = []; _crMountSticker = [];
     var p = document.getElementById('chatCreateRole'); if (!p) return;
@@ -619,9 +824,11 @@ function openCreateRole(editId) {
         }
     }
     p.classList.add('show');
+    if (window.KeyboardManager) window.KeyboardManager.activateKeyboardContext('chat-create-role');
 }
 function closeCreateRole() {
     var p = document.getElementById('chatCreateRole'); if (p) p.classList.remove('show');
+    if (window.KeyboardManager) window.KeyboardManager.deactivateKeyboardContext('chat-create-role');
     _chatEditingRoleId = null; _crAvatarData = ''; closeMountModal();
 }
 function selectRoleGender(g) {
@@ -1067,10 +1274,72 @@ function deleteRole(id) { _chatRoles = _chatRoles.filter(function (r) { return r
 /* ================================================================
    对话页 — 完全重构
    ================================================================ */
+var _chatConvTouchStartY = 0;
+
+function onChatConvBodyTouchStart(ev) {
+    var touch = ev.touches && ev.touches[0];
+    if (!touch) return;
+    _chatConvTouchStartY = touch.clientY;
+}
+
+function onChatConvBodyTouchMove(ev) {
+    var body = ev.currentTarget;
+    var touch = ev.touches && ev.touches[0];
+    if (!body || !touch) return;
+
+    var maxScrollTop = body.scrollHeight - body.clientHeight;
+    var deltaY = touch.clientY - _chatConvTouchStartY;
+    _chatConvTouchStartY = touch.clientY;
+
+    if (maxScrollTop <= 0) {
+        ev.preventDefault();
+        return;
+    }
+
+    var atTop = body.scrollTop <= 0;
+    var atBottom = body.scrollTop >= maxScrollTop - 1;
+    if ((atTop && deltaY > 0) || (atBottom && deltaY < 0)) {
+        ev.preventDefault();
+    }
+}
+
+function setChatConversationScrollLock(locked) {
+    var conv = document.getElementById('chatConversation');
+    var overlay = document.getElementById('chatAppOverlay');
+    var body = document.getElementById('chatConvBody');
+    if (conv) conv.classList.toggle('chat-conv-open', !!locked);
+    if (overlay) overlay.classList.toggle('chat-conv-open', !!locked);
+
+    if (body) {
+        if (locked) {
+            body.style.overscrollBehavior = 'contain';
+            body.style.webkitOverflowScrolling = 'touch';
+            if (!body._chatScrollGuardBound) {
+                body.addEventListener('touchstart', onChatConvBodyTouchStart, { passive: true });
+                body.addEventListener('touchmove', onChatConvBodyTouchMove, { passive: false });
+                body._chatScrollGuardBound = true;
+            }
+        } else {
+            body.style.overscrollBehavior = '';
+            body.style.webkitOverflowScrolling = '';
+            if (body._chatScrollGuardBound) {
+                body.removeEventListener('touchstart', onChatConvBodyTouchStart);
+                body.removeEventListener('touchmove', onChatConvBodyTouchMove);
+                body._chatScrollGuardBound = false;
+            }
+        }
+    }
+}
+
 function openConversation(rid) {
     var role = findRole(rid); if (!role) return;
     _chatCurrentConv = rid; role.unread = 0; saveChatRoles();
     _chatMultiSelectMode = false; _chatMultiSelected = []; _chatQuoteData = null;
+    ensureChatConversationKeyboardContext();
+    if (_chatConversationDeferredRenderTimer) {
+        clearTimeout(_chatConversationDeferredRenderTimer);
+        _chatConversationDeferredRenderTimer = 0;
+    }
 
     var conv = document.getElementById('chatConversation'); if (!conv) return;
     var dn = esc(role.remark || role.name);
@@ -1158,15 +1427,16 @@ function openConversation(rid) {
     h += '<div class="chat-conv-multiselect-bar" id="chatMultiBar" style="display:none"><div class="chat-conv-multi-info" id="chatMultiInfo">已选 0 条</div><div class="chat-conv-multi-actions"><div class="chat-conv-multi-btn danger" onclick="multiDeleteMsgs()">删除选中</div><div class="chat-conv-multi-btn" onclick="exitMultiSelect()">取消</div></div></div>';
 
     // 输入行 — 续写在左，发送在右
-    h += '<div class="chat-conv-input-row" id="chatInputRow">';
+    h += '<form class="chat-conv-input-row" id="chatInputRow" onsubmit="event.preventDefault(); sendChatMessage(); return false;">';
     h += '<div class="chat-conv-action-btn" onclick="toggleStickerPanel()" title="表情包"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></div>';
-    h += '<input class="chat-conv-input" id="chatConvInput" type="text" placeholder="说点什么..." onkeydown="if(event.key===\'Enter\'){event.preventDefault();event.stopPropagation();sendChatMessage();}">';
+    h += '<input class="chat-conv-input" id="chatConvInput" type="text" placeholder="说点什么..." enterkeyhint="send" onkeydown="return handleChatSoftEnter(event)" onkeypress="return handleChatSoftEnter(event)" onkeyup="return handleChatSoftEnter(event)">';
     // 续写键
     h += '<div class="chat-conv-action-btn continue-btn" onclick="continueChat()" title="续写"><svg viewBox="0 0 24 24"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></svg></div>';
     // 发送键
-    h += '<div class="chat-conv-action-btn send-btn" onclick="sendChatMessage()" title="发送"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></div>';
-    h += '</div>';
+    h += '<button type="submit" class="chat-conv-action-btn send-btn" title="发送"><svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>';
+    h += '</form>';
     h += '</div>'; // 关闭 bottombar
+    h += '</div>';
     // 表情包选择面板（移到 bottombar 外面）
     h += '<div class="chat-sticker-panel" id="chatStickerPanel"></div>';
 
@@ -1178,14 +1448,28 @@ function openConversation(rid) {
     h += '<input type="file" id="chatCameraPickFile" style="display:none" accept="image/*" capture="environment" onchange="handleChatImagePick(event)">';
 
     conv.innerHTML = h;
+    conv.style.display = '';
+    conv.classList.remove('chat-keyboard-active');
+    var root = getChatConversationRoot();
+    if (root) {
+        root.classList.remove('chat-keyboard-active');
+        root.style.setProperty('--chat-conv-bottom-bar-height', '0px');
+        root.style.setProperty('--chat-keyboard-inset', '0px');
+    }
     conv.classList.add('show');
+    if (window.KeyboardManager) window.KeyboardManager.activateKeyboardContext('chat-conversation');
+    setChatConversationScrollLock(true);
+    refreshChatConversationKeyboardContext();
     // ★ 壁纸：先立即应用一次，再在 setTimeout 里补一次（双保险）
     var _wpData = loadWallpaper(rid);
     if (_wpData) {
         var _b = document.getElementById('chatConvBody');
         if (_b) applyConvWallpaper(_wpData);
     }
-    setTimeout(function () {
+    _chatConversationDeferredRenderTimer = setTimeout(function () {
+        _chatConversationDeferredRenderTimer = 0;
+        if (_chatCurrentConv !== rid) return;
+        if (!conv.classList.contains('show')) return;
         var b = document.getElementById('chatConvBody');
         if (b) {
             b.scrollTop = b.scrollHeight;
@@ -1345,7 +1629,32 @@ function closeChatImagePreview() {
 
 function closeChatConversation() {
     var c = document.getElementById('chatConversation');
-    if (c) { c.classList.remove('show'); setTimeout(function () { c.innerHTML = ''; }, 300); }
+    var overlay = document.getElementById('chatAppOverlay');
+    var chatInput = document.getElementById('chatConvInput');
+    if (_chatConversationDeferredRenderTimer) {
+        clearTimeout(_chatConversationDeferredRenderTimer);
+        _chatConversationDeferredRenderTimer = 0;
+    }
+    if (chatInput && document.activeElement === chatInput) chatInput.blur();
+    if (window.KeyboardManager) window.KeyboardManager.deactivateKeyboardContext('chat-conversation');
+    setChatConversationScrollLock(false);
+    if (overlay) overlay.classList.remove('chat-keyboard-active');
+    if (c) {
+        c.style.transition = 'none';
+        c.classList.remove('show');
+        c.classList.remove('chat-keyboard-active');
+        c.style.display = 'none';
+        c.style.setProperty('--chat-conv-bottom-bar-height', '0px');
+        c.style.setProperty('--chat-keyboard-inset', '0px');
+        c.style.backgroundImage = '';
+        c.style.backgroundSize = '';
+        c.style.backgroundPosition = '';
+        c.offsetHeight;
+        setTimeout(function () {
+            c.innerHTML = '';
+            c.style.transition = '';
+        }, 0);
+    }
     _chatCurrentConv = null;
     _chatMultiSelectMode = false; _chatMultiSelected = []; _chatQuoteData = null;
     _pendingImageData = null;
@@ -2308,6 +2617,78 @@ function updateLastMsg(role) {
    ================================================================ */
 
 var _chatGenerating = false;
+var _chatSoftEnterLockUntil = 0;
+
+function shouldSendOnInputEnter(event) {
+    if (!event) return false;
+
+    var key = event.key;
+    var code = event.code;
+    var keyCode = event.keyCode;
+    var which = event.which;
+    var isEnterLike =
+        key === 'Enter' ||
+        key === 'Go' ||
+        key === 'Send' ||
+        key === 'Done' ||
+        key === 'Search' ||
+        code === 'Enter' ||
+        keyCode === 13 ||
+        which === 13;
+
+    if (!isEnterLike) return false;
+    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
+    if (event.isComposing) return false;
+
+    return true;
+}
+
+function handleChatSoftEnter(event) {
+    if (!shouldSendOnInputEnter(event)) return true;
+
+    var now = Date.now();
+    if (now < _chatSoftEnterLockUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+        }
+        return false;
+    }
+    _chatSoftEnterLockUntil = now + 120;
+
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') {
+        event.stopImmediatePropagation();
+    }
+
+    sendChatMessage();
+    return false;
+}
+
+function handleChatInputKeydown(event) {
+    if (!event) return;
+    var key = event.key;
+    var isEnterLike =
+        key === 'Enter' ||
+        key === 'Go' ||
+        key === 'Send' ||
+        key === 'Done' ||
+        key === 'Search' ||
+        key === 'Next';
+
+    if (!isEnterLike) return;
+    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (event.isComposing) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+
+    sendChatMessage();
+    return false;
+}
 
 function sendChatMessage() {
     var inp = document.getElementById('chatConvInput'); if (!inp) return;
